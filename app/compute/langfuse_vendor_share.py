@@ -1,4 +1,15 @@
-"""BC4 (part 1/2) -- `LangfuseVendorShareSource`: per-(sessionId, vendor)
+"""UNVERIFIED-CLAIM FLAG (#6, 2026-07-26 audit): the query shape this module
+depends on (see "DG-LLM-A2 RESOLUTION" below) was taken as given from a
+PRIOR session's live probe, never independently re-run in the session that
+wrote this module -- the same class of evidence ADR-0034 elsewhere in this
+project treats as insufficient to close a build-gate, yet this module is
+already shipped and computing real, customer-facing cost_fact numbers off
+it. Not a hidden gap (the caveat below is deliberate, not an oversight), but
+still an open item: re-run the DG-LLM-A2 probe for real, live, in a session
+that actually holds LANGFUSE_HOST/LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY,
+the next time this module is touched.
+
+BC4 (part 1/2) -- `LangfuseVendorShareSource`: per-(sessionId, vendor)
 Langfuse cost for a single day, the proxy-share input R11's split formula
 needs.
 

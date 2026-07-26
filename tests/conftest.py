@@ -11,6 +11,18 @@ from typing import Optional
 import pytest
 
 from app.db.migrate import run_migrations
+from worker.config import load_dotenv
+
+# (#11, 2026-07-26 audit) `.env` must be loaded BEFORE `_resolve_test_database_url()`
+# reads `os.environ.get("APP_DATABASE_URL")` as its "are DB-backed tests meant to run
+# this session" signal (see that function's own docstring/comments below) -- otherwise
+# a bare `pytest -q` with no manual `export` silently treats a real, `.env`-configured
+# APP_DATABASE_URL as "not configured" and skips every DB-backed test with no hint why.
+# Reusing `worker.config.load_dotenv` (not python-dotenv, no new dependency) matches
+# every other module in this codebase's `.env` convention and, like all of them, only
+# ever populates keys not already set in this process's environment -- an operator's
+# real exported `APP_DATABASE_URL` still wins, and `.env` on disk is never written to.
+load_dotenv()
 
 # ---------------------------------------------------------------------------
 # INC-001 (Symptom 2, 2026-07-20, specs/001-sonic-cost-dashboard/tasks.md):

@@ -128,10 +128,13 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from typing import Callable, Dict, List, Optional, Tuple
+
+import requests
 
 import poc_azure_cost_usage as _poc
 from poc_azure_cost_usage import (
@@ -498,6 +501,59 @@ def classify_and_aggregate(
 AZURE_BUILD_TIMEOUT_SECONDS = 120.0
 
 
+# AUDIT_2026-07-26.md finding #9 fix: "Azure adapter has zero retry logic ...
+# One transient error blocks the whole month's Azure numbers." Same placement
+# rule as `AZURE_BUILD_TIMEOUT_SECONDS` immediately above -- per this feature's
+# Explicit Non-Approach ("Rejected: reimplementing/modifying poc_azure_cost_
+# usage.py's ... logic"), the retry lives HERE, at this wrapper's own call
+# site, never inside the POC. It wraps the ENTIRE `build_live_report()` call
+# (all of its internal ARM/Monitor/Retail-Prices HTTP calls, ~238 resources'
+# worth of fan-out per the timeout-guard comment above) -- there is no way to
+# retry just the one failed HTTP call without reaching into the POC, which
+# this feature explicitly rejects. A retry after a transient failure therefore
+# re-runs the whole build from scratch; this coarseness is an accepted
+# trade-off, not something papered over.
+#
+# Retries ONLY on genuinely transient failures (`requests.exceptions.
+# ConnectionError`/`Timeout`, or `HTTPError` with status 429 or 5xx) -- see
+# `_is_transient_azure_error` below. Anything else (a `ValueError`,
+# `AzureAuthError`, a non-429 4xx `HTTPError`, `UnmappedAzureLineError`, ...)
+# is a permanent/config/logic error and is re-raised immediately, unchanged
+# from this method's pre-fix, no-retry behavior.
+#
+# 3 total attempts / short exponential backoff (2s, 4s -- i.e. base 2.0s,
+# doubled each retry) is deliberately small: the whole retry sequence
+# (attempts + sleeps) runs INSIDE the thread already bounded by
+# `AZURE_BUILD_TIMEOUT_SECONDS` (120s) via `worker.join(timeout=...)` in
+# `build()` below, and each attempt can itself take up to ~40-50s on a real
+# subscription scan (RK-D1, see the day-grain verification note in this
+# module's docstring) -- so this budget must leave room for at least one full
+# attempt to actually complete, not just for the backoff sleeps. 2s+4s=6s of
+# sleep, plus up to 3 attempts, stays comfortably inside a 120s budget for a
+# genuine transient blip without risking starving the outer timeout on its
+# own. Re-tune from real soak data exactly like `AZURE_BUILD_TIMEOUT_SECONDS`
+# -- no code change beyond these constants is required to do so.
+AZURE_BUILD_MAX_ATTEMPTS = 3
+AZURE_BUILD_RETRY_BACKOFF_BASE_SECONDS = 2.0
+
+
+def _is_transient_azure_error(exc: BaseException) -> bool:
+    """True only for the transient failure modes this fix is scoped to (see
+    `AZURE_BUILD_MAX_ATTEMPTS`'s comment above): a connection error, a
+    timeout, or an HTTP error whose response status is 429 or 5xx. Anything
+    else (including a 4xx `HTTPError` other than 429) is treated as
+    permanent/non-retryable."""
+    if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return True
+    if isinstance(exc, requests.exceptions.HTTPError):
+        response = exc.response
+        status_code = getattr(response, "status_code", None)
+        if status_code is None:
+            return False
+        return status_code == 429 or 500 <= status_code < 600
+    return False
+
+
 class AzureInfraCostSource:
     """Thin, pure-live wrapper around `poc_azure_cost_usage.build_live_report`.
     Mirrors `sonic_source_adapters`'s adapters: construction requires a
@@ -563,17 +619,41 @@ class AzureInfraCostSource:
         isolation mechanism actually needs -- "a bounded, LOUD failure
         instead of an indefinite, silent hang, without also wedging the
         process" -- is what this delivers.
+
+        AUDIT_2026-07-26.md finding #9 fix: the `_run` closure below also
+        retries the ENTIRE `build_live_report(...)` call up to
+        `AZURE_BUILD_MAX_ATTEMPTS` times, with a short exponential backoff
+        (`AZURE_BUILD_RETRY_BACKOFF_BASE_SECONDS`), but ONLY when the raised
+        exception is a genuinely transient one per `_is_transient_azure_error`
+        (connection error, timeout, or HTTP 429/5xx) -- see that constant's
+        own comment for why a retry re-runs the whole build, not just one
+        HTTP call, and why the attempt/backoff budget is sized the way it is.
+        A non-transient exception (or the final transient failure once
+        attempts are exhausted) is re-raised completely unwrapped, exactly
+        like this method's pre-retry, pre-fix behavior -- this fix changes
+        nothing about that contract. The retry loop runs entirely inside this
+        same daemon thread, so it remains subject to the SAME outer
+        `AZURE_BUILD_TIMEOUT_SECONDS` bound via `worker.join(timeout=...)`
+        below; if the outer timeout fires mid-retry, today's existing
+        timeout-guard behavior (raise `AzureReportError`, leave the daemon
+        thread to die on its own) applies unchanged -- there is no separate
+        early-cancellation mechanism for a retry in progress.
         """
         _scrub_blank_service_principal_env_vars()
         outcome: Dict[str, object] = {}
 
         def _run() -> None:
-            try:
-                outcome["report"] = _poc.build_live_report(
-                    self.subscription_id, period_ym, self.resource_groups
-                )
-            except BaseException as exc:  # noqa: BLE001 -- forward whatever build_live_report raised, unwrapped
-                outcome["error"] = exc
+            for attempt in range(1, AZURE_BUILD_MAX_ATTEMPTS + 1):
+                try:
+                    outcome["report"] = _poc.build_live_report(
+                        self.subscription_id, period_ym, self.resource_groups
+                    )
+                    return
+                except BaseException as exc:  # noqa: BLE001 -- forward whatever build_live_report raised, unwrapped
+                    if not _is_transient_azure_error(exc) or attempt == AZURE_BUILD_MAX_ATTEMPTS:
+                        outcome["error"] = exc
+                        return
+                    time.sleep(AZURE_BUILD_RETRY_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)))
 
         worker = threading.Thread(target=_run, name="azure-build-timeout-guard", daemon=True)
         worker.start()

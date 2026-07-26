@@ -1146,8 +1146,17 @@ class TestIntegration:
                 cur.execute("DELETE FROM cost_fact WHERE org_id = ANY(%s)", ([int(o) for o in test_org_ids],))
             db_conn.commit()
 
+    @requires_db
     def test_sys_i_005_credentials_are_asserted_read_only_not_merely_well_behaved(self, monkeypatch):
-        """SYS-I-005 -- even an over-permissioned role is still blocked by layers (b)/(c), not just (a)."""
+        """SYS-I-005 -- even an over-permissioned role is still blocked by layers (b)/(c), not just (a).
+
+        (#11, 2026-07-26 audit) Missing `@requires_db` here meant this test
+        ran even with no DB configured, then hard-failed inside the plain
+        Python call to `test_sys_i_001_...` below (which itself opens a real
+        connection) instead of skipping like every other DB-backed case in
+        this class -- pytest's skipif machinery only fires for the test item
+        pytest collects, never for a bare method call to a decorated method.
+        """
         import inspect
 
         import worker.db.sonic as sonic_mod

@@ -20,6 +20,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+import requests
 
 import poc_azure_cost_usage as poc
 import sonic_source_adapters
@@ -876,6 +877,154 @@ class TestAzureBuildTimeoutGuard:
         default_timeout = AzureInfraCostSource.build.__globals__["AZURE_BUILD_TIMEOUT_SECONDS"]
         assert default_timeout > 10
         assert default_timeout < 3600  # sub-hour, not "forever"
+
+
+class TestAzureBuildRetryOnTransientError:
+    """AUDIT_2026-07-26.md finding #9 fix: `build()` retries the ENTIRE
+    `build_live_report(...)` call up to `AZURE_BUILD_MAX_ATTEMPTS` times, but
+    ONLY for genuinely transient failures (`requests.exceptions.
+    ConnectionError`/`Timeout`, or an `HTTPError` with a 429/5xx response) --
+    everything else must raise immediately, on the first attempt, unchanged
+    from this method's pre-fix behavior.
+
+    Same `__globals__`-patching gotcha as `TestAzureBuildTimeoutGuard` above
+    (read that class's docstring): a sibling test elsewhere in this file
+    deletes this module from `sys.modules` and re-imports it, so module-level
+    constants are patched via `AzureInfraCostSource.build.__globals__`, never
+    a plain `monkeypatch.setattr(module, ...)`. Backoff constants are patched
+    down to ~0 here so these tests don't actually sleep for real seconds.
+    """
+
+    def _zero_backoff(self, monkeypatch, max_attempts=3):
+        monkeypatch.setitem(
+            AzureInfraCostSource.build.__globals__, "AZURE_BUILD_MAX_ATTEMPTS", max_attempts
+        )
+        monkeypatch.setitem(
+            AzureInfraCostSource.build.__globals__, "AZURE_BUILD_RETRY_BACKOFF_BASE_SECONDS", 0.0
+        )
+        # Generous enough to never fire in these tests (they don't hang) --
+        # only the retry constants above are under test here.
+        monkeypatch.setitem(AzureInfraCostSource.build.__globals__, "AZURE_BUILD_TIMEOUT_SECONDS", 5.0)
+
+    def test_transient_error_is_retried_then_succeeds(self, monkeypatch):
+        """A `build_live_report` stand-in that raises a transient
+        `ConnectionError` (N-1) times then succeeds on the final attempt: the
+        real report is eventually returned and the stand-in is called
+        exactly `AZURE_BUILD_MAX_ATTEMPTS` times (2 failures + 1 success)."""
+        self._zero_backoff(monkeypatch, max_attempts=3)
+
+        expected_report = _report(
+            [_line(resource_type=RT_VM, category="Virtual Machine", method="computed", amount_usd=1.0)]
+        )
+        calls = {"count": 0}
+
+        def _flaky_build_live_report(subscription_id, period, resource_groups):
+            calls["count"] += 1
+            if calls["count"] < 3:
+                raise requests.exceptions.ConnectionError("transient blip")
+            return expected_report
+
+        monkeypatch.setattr(poc, "build_live_report", _flaky_build_live_report)
+
+        source = AzureInfraCostSource(subscription_id="sub-1", resource_groups=None)
+        result = source.build("2026-07")
+
+        assert result is expected_report
+        assert calls["count"] == 3
+
+    def test_non_transient_error_raises_immediately_with_no_retry(self, monkeypatch):
+        """A stand-in that raises a plain `ValueError` (a permanent/logic
+        error, not a transient one) must raise immediately on the first
+        attempt -- no retry -- and the stand-in must be called exactly
+        once."""
+        self._zero_backoff(monkeypatch, max_attempts=3)
+
+        calls = {"count": 0}
+
+        def _permanently_broken_build_live_report(subscription_id, period, resource_groups):
+            calls["count"] += 1
+            raise ValueError("not a transient failure")
+
+        monkeypatch.setattr(poc, "build_live_report", _permanently_broken_build_live_report)
+
+        source = AzureInfraCostSource(subscription_id="sub-1", resource_groups=None)
+        with pytest.raises(ValueError, match="not a transient failure"):
+            source.build("2026-07")
+
+        assert calls["count"] == 1
+
+    def test_non_transient_http_403_raises_immediately_with_no_retry(self, monkeypatch):
+        """A non-429 4xx `HTTPError` (e.g. a 403) is treated as permanent,
+        not transient -- must raise immediately, no retry."""
+        self._zero_backoff(monkeypatch, max_attempts=3)
+
+        calls = {"count": 0}
+        response = requests.Response()
+        response.status_code = 403
+
+        def _forbidden_build_live_report(subscription_id, period, resource_groups):
+            calls["count"] += 1
+            raise requests.exceptions.HTTPError("403 forbidden", response=response)
+
+        monkeypatch.setattr(poc, "build_live_report", _forbidden_build_live_report)
+
+        source = AzureInfraCostSource(subscription_id="sub-1", resource_groups=None)
+        with pytest.raises(requests.exceptions.HTTPError, match="403 forbidden"):
+            source.build("2026-07")
+
+        assert calls["count"] == 1
+
+    def test_transient_error_exhausting_all_attempts_raises_original_unwrapped(self, monkeypatch):
+        """A stand-in that ALWAYS raises a transient error: after exhausting
+        `AZURE_BUILD_MAX_ATTEMPTS` attempts, the original exception type and
+        message are what's ultimately raised, completely unwrapped, and the
+        stand-in was called exactly `AZURE_BUILD_MAX_ATTEMPTS` times."""
+        self._zero_backoff(monkeypatch, max_attempts=3)
+
+        calls = {"count": 0}
+
+        def _always_transient_build_live_report(subscription_id, period, resource_groups):
+            calls["count"] += 1
+            raise requests.exceptions.Timeout("always times out")
+
+        monkeypatch.setattr(poc, "build_live_report", _always_transient_build_live_report)
+
+        source = AzureInfraCostSource(subscription_id="sub-1", resource_groups=None)
+        with pytest.raises(requests.exceptions.Timeout, match="always times out"):
+            source.build("2026-07")
+
+        assert calls["count"] == 3
+
+    def test_http_5xx_and_429_are_treated_as_transient(self, monkeypatch):
+        """Direct unit check of the transient-classification helper itself
+        for the boundary values this ticket calls out: 429 and the 5xx
+        range are transient; other 4xx codes are not."""
+        from app.compute.azure_infra_cost import _is_transient_azure_error
+
+        def _http_error(status_code):
+            response = requests.Response()
+            response.status_code = status_code
+            return requests.exceptions.HTTPError(f"{status_code}", response=response)
+
+        assert _is_transient_azure_error(_http_error(429)) is True
+        assert _is_transient_azure_error(_http_error(500)) is True
+        assert _is_transient_azure_error(_http_error(503)) is True
+        assert _is_transient_azure_error(_http_error(599)) is True
+        assert _is_transient_azure_error(_http_error(404)) is False
+        assert _is_transient_azure_error(_http_error(400)) is False
+        assert _is_transient_azure_error(requests.exceptions.ConnectionError("x")) is True
+        assert _is_transient_azure_error(requests.exceptions.Timeout("x")) is True
+        assert _is_transient_azure_error(ValueError("x")) is False
+
+    def test_azure_build_retry_constants_are_sane_defaults(self):
+        """Documentation-level sanity check on the shipped defaults (not the
+        patched-down test values above): a small, bounded attempt count and
+        a short backoff base, comfortably inside `AZURE_BUILD_TIMEOUT_SECONDS`
+        for a normal transient blip."""
+        max_attempts = AzureInfraCostSource.build.__globals__["AZURE_BUILD_MAX_ATTEMPTS"]
+        backoff_base = AzureInfraCostSource.build.__globals__["AZURE_BUILD_RETRY_BACKOFF_BASE_SECONDS"]
+        assert 1 < max_attempts <= 5
+        assert 0 < backoff_base <= 10
 
 
 # --------------------------------------------------------------------------

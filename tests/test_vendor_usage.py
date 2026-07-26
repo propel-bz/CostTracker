@@ -17,6 +17,8 @@ import pytest
 from app.compute.vendor_usage import (
     E2B_RATE_USD_PER_HOUR,
     PARALLEL_AI_RATE_USD,
+    RATE_LAST_VERIFIED_DATE,
+    RATE_STALENESS_LIMIT_DAYS,
     VENDOR_USAGE_SLICES,
     CostFactRow,
     compute_e2b_slice,
@@ -75,6 +77,24 @@ def test_ac1_rate_constants_and_slices():
     assert PARALLEL_AI_RATE_USD == Decimal("0.30")
     assert E2B_RATE_USD_PER_HOUR == Decimal("0.1332")
     assert VENDOR_USAGE_SLICES == ("parallel_ai", "e2b")
+
+
+def test_rates_have_not_gone_stale():
+    """(#8, 2026-07-26 audit) Neither PARALLEL_AI_RATE_USD nor
+    E2B_RATE_USD_PER_HOUR has a live-pollable pricing API behind it (unlike
+    Azure's prices.azure.com adapter) -- see the module's own STALENESS GUARD
+    comment. This is the backstop: once RATE_STALENESS_LIMIT_DAYS elapses
+    since RATE_LAST_VERIFIED_DATE, this test fails on purpose, forcing a
+    human to re-check docs.parallel.ai/getting-started/pricing and this org's
+    e2b/build.prod.ts template spec, then bump RATE_LAST_VERIFIED_DATE --
+    rather than a stale rate silently skewing cost_fact rows indefinitely."""
+    age_days = (date.today() - RATE_LAST_VERIFIED_DATE).days
+    assert age_days <= RATE_STALENESS_LIMIT_DAYS, (
+        f"PARALLEL_AI_RATE_USD/E2B_RATE_USD_PER_HOUR (app/compute/vendor_usage.py) were last "
+        f"manually verified {age_days}d ago, past the {RATE_STALENESS_LIMIT_DAYS}d limit -- "
+        "re-check docs.parallel.ai/getting-started/pricing and e2b/build.prod.ts for rate "
+        "drift, then bump RATE_LAST_VERIFIED_DATE."
+    )
 
 
 def test_check_constraint_invariant_rejects_malformed_rows():

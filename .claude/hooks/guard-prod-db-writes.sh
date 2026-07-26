@@ -39,4 +39,47 @@ if printf '%s' "$command" | grep -qiE "$sonic_ref"; then
   fi
 fi
 
+# (#3, 2026-07-26 audit) The check above only ever saw the literal Bash command
+# string — a plain `python3 script.py` defeated it completely even when
+# script.py itself referenced Sonic and issued writes, since neither regex ever
+# looked inside the file being executed. This widens coverage to the CONTENTS
+# of any locally-readable *.py/*.sh file this command appears to hand to an
+# interpreter — it does NOT close the gap. Still a heuristic: it cannot see
+# into files fetched/generated at runtime, piped from stdin, base64-decoded, or
+# otherwise assembled dynamically, and it remains Bash-matcher-only (any
+# non-Bash code-execution path is outside this hook's reach entirely). The
+# read-only DB role + bounded statement_timeout (worker/db/sonic.py, genuinely
+# exercised by tests/test_sonic_connection.py's real write/DDL attempts) is the
+# actual enforcement layer regardless of whether this heuristic catches a
+# given case — see ADR-0001 and this audit's own "held up well" findings.
+#
+# `tests/` and `.claude/` are excluded from this content scan (live-confirmed
+# necessary while writing this fix: `bash -n .claude/hooks/guard-prod-db-
+# writes.sh` and `pytest tests/test_sonic_connection.py` both false-positived
+# without this exclusion — the former is this guard's own source discussing
+# its own patterns, the latter is the test suite that deliberately attempts
+# real INSERT/UPDATE/DELETE against a Sonic-shaped DSN to PROVE the read-only
+# guarantee holds). Both directories are reviewed, version-controlled project
+# infrastructure, not the ad-hoc "an agent writes and runs a one-off script"
+# scenario this widening targets — narrowing scope here trades a small amount
+# of theoretical coverage for not blocking ordinary development on this repo.
+for token in $command; do
+  candidate="${token//[\'\"]/}"
+  case "$candidate" in
+    tests/*|.claude/*)
+      continue
+      ;;
+  esac
+  case "$candidate" in
+    *.py|*.sh)
+      if [ -f "$candidate" ] \
+        && grep -qiE "$sonic_ref" "$candidate" 2>/dev/null \
+        && grep -qiE "$write_sql" "$candidate" 2>/dev/null; then
+        echo "BLOCKED by guard-prod-db-writes.sh: this command executes '$candidate', which itself references the Sonic database connection AND contains a write/DDL-shaped SQL keyword. Writes to Sonic production are never permitted from this repo (ADR-0001: read-only boundary). If this is a false positive (the file only mentions these keywords in a comment/string, or references a different, non-Sonic database), route the actual verification through db-safety-auditor instead of running it directly." >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
 exit 0

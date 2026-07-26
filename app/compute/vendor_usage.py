@@ -125,8 +125,26 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from app.compute.org_scope import R5_EXCLUDED_ORG_IDS as EXCLUDED_ORG_IDS
 
 # Rate constants -- module-level, with a provenance comment each (plan.md C5).
+#
+# STALENESS GUARD (#8, 2026-07-26 audit): unlike Azure's adapter, which polls
+# prices.azure.com live, neither vendor here has a machine-checkable pricing
+# API to poll -- Parallel.ai's rate is a tier off a docs.parallel.ai pricing
+# PAGE (confirmed by hand, not an API response), and E2B's isn't a public
+# price at all: it's this org's own per-hour cost derived from a template
+# spec in a SIBLING repo (~/propel/sonic-be/e2b/build.prod.ts), so there is
+# nothing external to fetch. A real live-fetch integration (the audit's own
+# suggested fix) isn't available for either vendor -- so instead,
+# RATE_LAST_VERIFIED_DATE + RATE_STALENESS_LIMIT_DAYS below give the same
+# protection the audit was actually after ("a vendor price change silently
+# skews cost_fact rows until someone manually notices"): once the limit
+# elapses, tests/test_vendor_usage.py::test_rates_have_not_gone_stale FAILS,
+# forcing a conscious re-check + bump of the date, rather than a rate drifting
+# silently forever.
 PARALLEL_AI_RATE_USD = Decimal("0.30")  # "ultra" tier; parallel.ai/pricing + docs.parallel.ai, confirmed 2026-07-24
 E2B_RATE_USD_PER_HOUR = Decimal("0.1332")  # propel-ci 2vCPU/2048MiB template, e2b/build.prod.ts
+
+RATE_LAST_VERIFIED_DATE = date(2026, 7, 24)
+RATE_STALENESS_LIMIT_DAYS = 120
 
 VENDOR_USAGE_SLICES = ("parallel_ai", "e2b")
 

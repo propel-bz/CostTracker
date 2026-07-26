@@ -697,23 +697,31 @@ def compute_llm_cost_facts(
             informational_org_costs, _ = _split_by_org(vendor_session_costs, session_to_org, informational_orgs)
 
         if denom > 0:
+            # (#10, 2026-07-26 audit) share/denominator division happens in
+            # Decimal, not float: raw inputs (org_costs/denom) are float
+            # proxy signals from Langfuse, so Decimal(str(...)) conversion at
+            # the boundary is unavoidable, but the DIVISION itself must be
+            # Decimal/Decimal -- never float/float with the float RESULT
+            # wrapped in Decimal(str(...)) afterward, which bakes float
+            # division's own rounding into what money math treats as exact.
+            denom_dec = Decimal(str(denom))
             for oid in scoped_orgs:
-                share = org_costs.get(oid, 0.0) / denom
-                amount = (real_total * Decimal(str(share))).quantize(AMOUNT_QUANT, rounding=ROUND_HALF_UP)
+                share = Decimal(str(org_costs.get(oid, 0.0))) / denom_dec
+                amount = (real_total * share).quantize(AMOUNT_QUANT, rounding=ROUND_HALF_UP)
                 cost_facts.append(LLMCostFact(
                     org_id=oid, vendor=vendor, period=period, state="computed",
                     amount_usd=amount, method=METHOD_ADMIN_TOTAL_TIMES_LANGFUSE_SHARE,
                     blocked_reason=None, run_id=run_id,
                     proxy_metric=PROXY_METRIC_LANGFUSE_SESSION_COST_SHARE,
-                    proxy_share=Decimal(str(share)).quantize(SHARE_QUANT, rounding=ROUND_HALF_UP),
+                    proxy_share=share.quantize(SHARE_QUANT, rounding=ROUND_HALF_UP),
                 ))
-            unattributed_share = unattributed_amount / denom
+            unattributed_share = Decimal(str(unattributed_amount)) / denom_dec
             unattributed_amt = (
-                real_total * Decimal(str(unattributed_share))
+                real_total * unattributed_share
             ).quantize(AMOUNT_QUANT, rounding=ROUND_HALF_UP)
             unattributed_rows.append(UnattributedLLM(
                 period=period, vendor=vendor, amount_usd=unattributed_amt,
-                pct_of_llm=Decimal(str(unattributed_share)).quantize(
+                pct_of_llm=unattributed_share.quantize(
                     Decimal("0.000001"), rounding=ROUND_HALF_UP
                 ),
                 run_id=run_id, state="computed", blocked_reason=None,
@@ -730,15 +738,18 @@ def compute_llm_cost_facts(
                 # informational (option (a)), not a redistribution of the
                 # real customer-facing split.
                 extended_denom = denom + sum(informational_org_costs.values())
+                extended_denom_dec = Decimal(str(extended_denom))
                 for oid in informational_orgs:
-                    info_share = (informational_org_costs.get(oid, 0.0) / extended_denom) if extended_denom > 0 else 0.0
-                    info_amount = (real_total * Decimal(str(info_share))).quantize(AMOUNT_QUANT, rounding=ROUND_HALF_UP)
+                    info_share = (
+                        Decimal(str(informational_org_costs.get(oid, 0.0))) / extended_denom_dec
+                    ) if extended_denom > 0 else Decimal("0")
+                    info_amount = (real_total * info_share).quantize(AMOUNT_QUANT, rounding=ROUND_HALF_UP)
                     informational_facts.append(LLMCostFact(
                         org_id=oid, vendor=vendor, period=period, state="computed",
                         amount_usd=info_amount, method=METHOD_ADMIN_TOTAL_TIMES_LANGFUSE_SHARE_INFORMATIONAL,
                         blocked_reason=None, run_id=run_id,
                         proxy_metric=PROXY_METRIC_LANGFUSE_SESSION_COST_SHARE,
-                        proxy_share=Decimal(str(info_share)).quantize(SHARE_QUANT, rounding=ROUND_HALF_UP),
+                        proxy_share=info_share.quantize(SHARE_QUANT, rounding=ROUND_HALF_UP),
                     ))
         elif real_total != 0:
             # FIX (post-qa-engineer live-reproduction; see module docstring's
@@ -768,9 +779,10 @@ def compute_llm_cost_facts(
                 # all, anywhere, for this vendor/day.
                 extended_denom = sum(informational_org_costs.values())
                 if extended_denom > 0:
+                    extended_denom_dec = Decimal(str(extended_denom))
                     for oid in informational_orgs:
-                        info_share = informational_org_costs.get(oid, 0.0) / extended_denom
-                        info_amount = (real_total * Decimal(str(info_share))).quantize(
+                        info_share = Decimal(str(informational_org_costs.get(oid, 0.0))) / extended_denom_dec
+                        info_amount = (real_total * info_share).quantize(
                             AMOUNT_QUANT, rounding=ROUND_HALF_UP
                         )
                         informational_facts.append(LLMCostFact(
@@ -778,7 +790,7 @@ def compute_llm_cost_facts(
                             amount_usd=info_amount, method=METHOD_ADMIN_TOTAL_TIMES_LANGFUSE_SHARE_INFORMATIONAL,
                             blocked_reason=None, run_id=run_id,
                             proxy_metric=PROXY_METRIC_LANGFUSE_SESSION_COST_SHARE,
-                            proxy_share=Decimal(str(info_share)).quantize(SHARE_QUANT, rounding=ROUND_HALF_UP),
+                            proxy_share=info_share.quantize(SHARE_QUANT, rounding=ROUND_HALF_UP),
                         ))
                 else:
                     informational_facts += _blocked_facts(informational_orgs, vendor, period, reason, run_id)
