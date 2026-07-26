@@ -1,0 +1,36 @@
+# Version control / editor / harness state
+.git
+.github
+.claude
+.codacy
+.vscode
+
+# Secrets -- .env holds real credentials locally; never let it into a build
+# context or image layer (constitution rule 2: secrets never committed).
+.env
+
+# Local dev virtualenv -- the image builds its own inside the Dockerfile.
+.venv
+
+# Python cruft
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Tests and docs -- not needed at runtime.
+tests/
+specs/
+archive/
+*.md
+
+# Generated/tool-cache artifacts (see .gitignore for the same list).
+.cache/
+.playwright-mcp/
+graphify-out/
+
+# Large screenshots/analysis images at repo root -- not read by any running
+# code, just bloats the build context.
+*.png
+*.pdf
+*.txt
+!requirements*.txt
