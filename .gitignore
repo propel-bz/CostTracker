@@ -1,0 +1,47 @@
+
+
+#Ignore vscode AI rules
+.github/instructions/codacy.instructions.md
+
+# Live credentials for poc_org_cost_allocation.py -- never commit real secrets
+.env
+
+# Local virtual environment for poc_org_cost_allocation.py
+.venv
+
+# On-disk per-period vendor word-count cache (T7/F4 AC4, RK7) -- generated
+# at runtime, not source.
+.cache/
+
+# Generated/tool-cache artifacts -- regeneratable, not source (audit #4,
+# 2026-07-26: keeping these out of history is part of the fix, not an
+# afterthought -- a repo with no prior history should not start one by
+# committing pycache/log noise).
+__pycache__/
+*.pyc
+.pytest_cache/
+.playwright-mcp/
+.codacy/logs/
+graphify-out/cache/
+
+# Per-process scheduler lock (session id/pid/start time) -- rewritten every
+# session, not meaningful history (found churning during audit-fix work,
+# 2026-07-26).
+.claude/scheduled_tasks.lock
+
+# Confidential internal planning docs (explicitly marked "Propel Confidential
+# -- Internal" and naming a real colleague) plus ad-hoc dev screenshots/live
+# reports that render real dollar figures for real named customers directly
+# in the dashboard UI -- never appropriate for a public repo (2026-07-26,
+# pre-first-push review). Kept locally; not pushed.
+archive/
+
+# Ad-hoc analysis screenshots taken at the repo root during development --
+# same reason as archive/ above: several render real per-org $ figures.
+*.png
+*.pdf
+
+# Generated knowledge-graph output (graphify skill) -- derived entirely from
+# this same source, re-generatable, and duplicates the same customer-
+# identifying detail already reviewed/decided on in specs/docs; not source.
+graphify-out/
